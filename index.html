@@ -1412,6 +1412,9 @@ async function loadViewerData(){
     if(res&&res.ok){
       member=res.member||{}; kpi=res.kpi||{};
       charts=res.charts||{}; rincian=res.rincian||[];
+      // Samakan dengan halaman Ringkasan Belanja: total periode terbaru dihitung dari rincian (jumlah item), bukan dari kolom Sheet1.
+      try{ if(window.KS_PER&&rincian.length){ const z=window.KS_PER.recalc(rincian);
+        if(z){ kpi.belanjaSheet1=kpi.belanjaMonth; kpi.belanjaMonth=z.cur; kpi.belanjaPeriod=z.label; if(!kpi.belanjaAsOf)kpi.belanjaAsOf=z.maxIso; } } }catch(e){}
     } else {
       error=res?.error||'Gagal memuat data. Pastikan backend URL sudah dikonfigurasi di Settings.';
     }
@@ -1491,7 +1494,7 @@ ${kpiCards.map(c=>`
     <h3><i class="${c.icon}"></i>&nbsp;${c.label}</h3>
     <h2 style="font-size:1rem;margin-top:6px">${c.val}</h2>${c.note?`<div style="font-size:.72rem;color:var(--mut);margin-top:4px">${c.note}</div>`:''}
   </div>`).join('')}
-</div>${kpi.belanjaAsOf?`<div style="margin-top:14px;padding:10px 14px;border-radius:12px;font-size:.82rem;color:var(--tl);border-left:4px solid var(--sc)"><i class="fas fa-circle-info"></i> <b>Belanja Bulan Ini</b> dihitung dari database transaksi koperasi yang terakhir diunggah, yaitu sampai dengan tanggal <b>${fmtD(kpi.belanjaAsOf)}</b>. Transaksi setelah tanggal tersebut baru muncul setelah database berikutnya diunggah.</div>`:''}`;
+</div>${kpi.belanjaAsOf?`<div style="margin-top:14px;padding:10px 14px;border-radius:12px;font-size:.82rem;color:var(--tl);border-left:4px solid var(--sc)"><i class="fas fa-circle-info"></i> <b>Belanja Bulan Ini</b>${kpi.belanjaPeriod?' (periode <b>'+kpi.belanjaPeriod+'</b>)':''} dihitung dari database transaksi koperasi yang terakhir diunggah, yaitu sampai dengan tanggal <b>${fmtD(kpi.belanjaAsOf)}</b>. Transaksi setelah tanggal tersebut baru muncul setelah database berikutnya diunggah.</div>`:''}`;
 }
 
 // ══════════════════════════════════════════════════
@@ -3564,7 +3567,7 @@ function monthForDate(d,preset,sd,ed){
 const RCOLS=['CODE','Code Pelanggan','NO.','RESI','KODE PELANGGAN','COB','NAMA PELANGGAN','NAMA BARANG','ALAMAT PELANGGAN','SATUAN','QTY','HARGA','TOTAL','TANGGAL'];
 const BATCH=1500,SHOW=20;
 const S={tables:new Map(),files:[],trx:[],stat:{},excluded:new Set(),q:'',busy:false,
-  ui:{preset:'cutoff',month:'',sd:29,ed:28,from:'',to:'',s1:'',s2:'',mode:'replace',upd:true}};
+  ui:{preset:'cutoff',month:'',sd:29,ed:28,from:'',to:'',s1:'',s2:'',mode:'period',upd:true}};
 
 // ───────────────────────── baca file ─────────────────────────
 async function loadXlsx(file){
@@ -3862,6 +3865,34 @@ async function sendBatch(payload){
   }
   return null;
 }
+function modeNote(){const e=$i('ibModeNote');if(e)e.style.display=($i('ibMode').value==='period')?'none':'block'}
+// Simpan per periode: bagi transaksi terpilih menurut periode cut-off, kirim tiap periode ke sheet "Rincian YYYY-MM"
+async function syncByPeriod(sel,upd){
+  const pr=S.ui.preset==='cutoff'?'cutoff':'month',sd=S.ui.sd||29,ed=S.ui.ed||28;
+  const g=new Map();
+  for(const t of sel){if(!t.tgl)continue;const k=monthForDate(t.tgl,pr,sd,ed);if(!g.has(k))g.set(k,[]);g.get(k).push(t)}
+  const keys=[...g.keys()].sort();
+  if(!keys.length){toast('Transaksi terpilih tidak punya tanggal.',true);return}
+  const latest=keys[keys.length-1];
+  const partial=k=>{const pd=periodDates(pr,k,sd,ed);return S.excluded.size>0||(pd&&S.ui.from&&S.ui.from>pd[0])};
+  const lines=keys.map(k=>'• '+k+': '+fmtNum(g.get(k).length)+' transaksi'+(partial(k)?' (SEBAGIAN — tidak mencakup seluruh periode)':'')).join('\n');
+  if(!confirm('Kirim '+keys.length+' periode ke sheet "Rincian YYYY-MM" di Google Drive?\n\n'+lines+'\n\nIsi sheet periode yang sama DIGANTI dengan transaksi terpilih. Pilih seluruh tanggal periode agar total di Ringkasan Belanja lengkap.'+(upd?'\n"Belanja Bulan ini" di Sheet1 diperbarui dari periode terbaru ('+latest+').':'')))return;
+  S.busy=true;renderKpi();let okN=0,rowsTot=0,last=null;
+  try{
+    for(const k of keys){
+      const r=await syncPeriod(g.get(k),k,m=>msg('ibSm',m),upd&&k===latest);
+      if(!r.ok){msg('ibSm','Periode '+k+' gagal: '+r.error,'er');break}
+      okN++;rowsTot+=r.rows;last=r.last;
+    }
+  }finally{S.busy=false;renderKpi()}
+  if(okN){
+    invalidateCache('viewerData');
+    let t='✓ Selesai: '+okN+' periode ('+fmtNum(rowsTot)+' baris) tersimpan ke sheet per periode.';
+    if(last&&last.belanjaUpdated!=null)t+=' "Belanja Bulan ini": '+fmtNum(last.belanjaUpdated)+' anggota diperbarui.';
+    if(okN<keys.length)t+=' '+(keys.length-okN)+' periode belum terkirim.';
+    msg('ibSm',t,okN<keys.length?'wa':'ok');toast('Data belanja tersimpan ke Google Drive');loadInfo();
+  }
+}
 async function syncToDrive(){
   if(S.busy)return;
   if(!USE_BACKEND||!SESSION_TOKEN){toast('Belum terhubung ke backend.',true);return}
@@ -3869,6 +3900,7 @@ async function syncToDrive(){
   let rows=exportRows(sel);if(!rows.length){toast('Transaksi terpilih tidak punya item.',true);return}
   const mode=$i('ibMode').value,upd=$i('ibUpd').checked;
   S.ui.mode=mode;S.ui.upd=upd;
+  if(mode==='period')return syncByPeriod(sel,upd);
   const cust=new Set(sel.map(t=>t.code)).size;
   const per=(S.ui.from||S.ui.to)?`${idDate(S.ui.from)} s/d ${idDate(S.ui.to)}`:'semua tanggal';
   const ask=`Kirim ${fmtNum(sel.length)} transaksi (${fmtNum(rows.length)} baris item, ${fmtNum(cust)} pelanggan)\nperiode ${per} ke tab "Rincian" di Google Drive?\n\n`+
@@ -3987,9 +4019,11 @@ const TPL=()=>`
   <div class="ib-msg" id="ibInfo" style="margin:0 0 12px">Memuat info tab Rincian…</div>
   <div class="ib-g">
     <label>Cara menyimpan<select class="fc" id="ibMode">
-      <option value="replace">Ganti isi tab Rincian dengan transaksi terpilih</option>
+      <option value="period">Per periode — simpan ke sheet "Rincian YYYY-MM" (sama dengan Ringkasan Belanja) · disarankan</option>
+      <option value="replace">Ganti isi tab Rincian dengan transaksi terpilih (cara lama)</option>
       <option value="merge">Gabungkan: timpa RESI yang sama, data lain tetap</option></select></label>
   </div>
+  <div class="ib-msg wa" id="ibModeNote" style="margin:8px 0;display:none">Cara lama hanya mengisi tab "Rincian" dan kolom "Belanja Bulan ini" di Sheet1, sedangkan halaman Ringkasan Belanja membaca sheet per periode "Rincian YYYY-MM". Akibatnya angka Dashboard dan Ringkasan bisa berbeda. Gunakan "Per periode".</div>
   <label class="ib-chk"><input type="checkbox" id="ibUpd"><span>Perbarui juga kolom <b>"Belanja Bulan ini"</b> di Sheet1 (jumlah TOTAL per anggota dari isi Rincian). Sel yang berisi rumus tidak ditimpa.</span></label>
   <div class="btn-grp" style="margin-top:12px">
     <button class="btn btn-pr" id="ibSend" type="button" disabled><i class="fas fa-cloud-upload-alt"></i> Kirim ke Google Drive</button>
@@ -4035,7 +4069,7 @@ function wire(){
     const c=e.target.closest('input[data-r]');if(!c)return;
     c.checked?S.excluded.delete(c.dataset.r):S.excluded.add(c.dataset.r);renderKpi();
   };
-  $i('ibMode').onchange=e=>{S.ui.mode=e.target.value};
+  $i('ibMode').onchange=e=>{S.ui.mode=e.target.value;modeNote()};
   $i('ibUpd').onchange=e=>{S.ui.upd=e.target.checked};
   $i('ibSend').onclick=syncToDrive;
   $i('ibXls').onclick=downloadXlsx;
@@ -4046,7 +4080,7 @@ function wire(){
   drRender();
 }
 function restore(){
-  $i('ibMode').value=S.ui.mode;$i('ibUpd').checked=S.ui.upd;$i('ibQ').value=S.q;
+  $i('ibMode').value=S.ui.mode;modeNote();$i('ibUpd').checked=S.ui.upd;$i('ibQ').value=S.q;
   renderFiles();
   syncPeriodInputs();
   if(S.tables.size){fillSel(false)}else{renderTrx()}
@@ -4735,6 +4769,15 @@ function perLabel(mk){
   return t;
 }
 const addTo=(m,k,v)=>m.set(k,(m.get(k)||0)+v);
+/* ── helper bersama Dashboard & Ringkasan: satu aturan hitung supaya angkanya selalu sama ── */
+function rincIso(r){const dmy=String(r.trxDate||'').match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);return r.trxIso||(dmy?dmy[3]+'-'+p2(dmy[2])+'-'+p2(dmy[1]):isoDate(r.trxDate))}
+function rincTot(r){const its=Array.isArray(r.items)?r.items:[];return its.length?its.reduce((a,i)=>a+(+i.total||0),0):(+r.amountReceived||0)}
+window.KS_PER={recalc(rincian){
+  const m=new Map();let maxIso='',curP='';
+  (rincian||[]).forEach(r=>{const iso=rincIso(r);if(!iso)return;const pk=r.periode||perKey(iso);addTo(m,pk,rincTot(r));if(iso>maxIso){maxIso=iso;curP=pk}});
+  if(!m.size)return null;
+  return{cur:m.get(curP)||0,curP,label:perLabel(curP),maxIso,totals:m};
+}};
 
 /* ── sumber data ── */
 // A) SQL lokal (hasil upload di Impor Belanja): semua pelanggan
